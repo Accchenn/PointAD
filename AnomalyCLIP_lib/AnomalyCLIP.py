@@ -4,6 +4,19 @@ from typing import Tuple, Union
 import numpy as np
 import torch
 from torch import nn
+import logging
+import hashlib
+
+
+logger = logging.getLogger(__name__)
+
+
+def _tensor_hash(x: torch.Tensor) -> str:
+    if not torch.is_tensor(x):
+        return ""
+    with torch.no_grad():
+        x_cpu = x.detach().float().cpu().contiguous().numpy()
+    return hashlib.sha256(x_cpu.tobytes()).hexdigest()
 
 
 class Bottleneck(nn.Module):
@@ -123,23 +136,31 @@ class ResidualAttentionBlock(nn.Module):
         self.ln_2 = LayerNorm(d_model)
         self.attn_mask = attn_mask
 
-    def attention(self, x: torch.Tensor):
+    def attention(self, x: torch.Tensor, return_attn=False):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
         if isinstance(self.attn, Attention):
             x = x.transpose(0, 1)
             x, x_ori = self.attn(x)
             return [x.transpose(0, 1), x_ori.transpose(0, 1)]
         else:
-            return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
+            # Modified to return attention weights if requested
+            if return_attn:
+                x, attn_weights = self.attn(x, x, x, need_weights=True, attn_mask=self.attn_mask)
+                return x, attn_weights
+            else:
+                return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
 
-    def forward(self, x, whole = False, ffn = False):
-        # print("xxxxx",x.shape)
+    def forward(self, x, whole = False, ffn = False, return_attn = False):
         # dual paths for blocks deeper than "d"
         
+        attn_weights = None
+
         if isinstance(self.attn, Attention):
             if isinstance(x, list):
                 if not ffn:
                     x, x_ori = x
+                    print("xxxxx",x.shape)
+
                     x_res = self.attention(self.ln_1(x_ori))
                     x_res, x_ori_res = x_res
                     x_ori += x_ori_res
@@ -169,8 +190,15 @@ class ResidualAttentionBlock(nn.Module):
 
         # singl path before "d"
         else:
-            x = x + self.attention(self.ln_1(x))
+            if return_attn:
+                x_attn, attn_weights = self.attention(self.ln_1(x), return_attn=True)
+                x = x + x_attn
+            else:
+                x = x + self.attention(self.ln_1(x))
             x = x + self.mlp(self.ln_2(x))
+        
+        if return_attn:
+            return x, attn_weights
         return x
 
 class ResidualAttentionBlock_learnable_token(nn.Module):
@@ -267,45 +295,239 @@ class Transformer(nn.Module):
         else:
             self.resblocks = nn.ModuleList([ResidualAttentionBlock(width, heads, attn_mask,) for i in range(layers)])
 
-    def ori_CLIP_with_patch_forward(self, x, out_layers):
+    def ori_CLIP_with_patch_forward(self, x, out_layers, pruning_config=None):
         idx = 0
         out_tokens = []
-        for r in self.resblocks:
+        
+        # Pruning Cache for HiPrune
+        shallow_attn_cache = None
+        pruning_indices = None
+        
+        from AnomalyCLIP_lib.pruning.methods import apply_fastv, apply_hiprune, apply_random
+        
+        for i, r in enumerate(self.resblocks):
             idx += 1
-            x = r(x)
+            print(f"layer id :{idx}")
+            
+            # Determine if we need to retrieve attention weights
+            need_attn = False
+            if pruning_config:
+                method = pruning_config.get('method')
+                trigger_layer = pruning_config.get('trigger_layer')
+                shallow_layer = pruning_config.get('shallow_layer')
+                
+                if method == 'fastv' and (i + 1) == trigger_layer:
+                    need_attn = True
+                elif method == 'hiprune' and ((i + 1) == shallow_layer or (i + 1) == trigger_layer):
+                    need_attn = True
+            
+            if need_attn:
+                x, attn_weights = r(x, return_attn=True)
+                
+                # Cache shallow attention for HiPrune
+                if pruning_config.get('method') == 'hiprune' and (i + 1) == pruning_config.get('shallow_layer'):
+                    shallow_attn_cache = attn_weights
+            else:
+                x = r(x)
+            
+            # Apply Pruning
+            if pruning_config and (i + 1) == pruning_config.get('trigger_layer'):
+                # print(f"DEBUG: Triggering pruning at layer {i+1}")
+                method = pruning_config.get('method')
+                keep_rate = pruning_config.get('keep_rate', 0.5)
+                
+                if method == 'fastv':
+                    x = x.permute(1, 0, 2)
+                    x, pruning_indices = apply_fastv(x, attn_weights, keep_rate)
+                    try:
+                        logger.info(
+                            "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                            method,
+                            i + 1,
+                            keep_rate,
+                            tuple(pruning_indices.shape),
+                            _tensor_hash(x),
+                        )
+                    except Exception:
+                        pass
+                    x = x.permute(1, 0, 2)
+                elif method == 'hiprune':
+                    alpha = pruning_config.get('alpha', 0.5)
+                    grid_size = pruning_config.get('grid_size', (14, 14)) # Default 14x14 for 224, check logic
+                    x = x.permute(1, 0, 2)
+                    x, pruning_indices = apply_hiprune(x, shallow_attn_cache, attn_weights, keep_rate, alpha, grid_size)
+                    try:
+                        logger.info(
+                            "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                            method,
+                            i + 1,
+                            keep_rate,
+                            tuple(pruning_indices.shape),
+                            _tensor_hash(x),
+                        )
+                    except Exception:
+                        pass
+                    x = x.permute(1, 0, 2)
+                elif method == 'random':
+                    x = x.permute(1, 0, 2)
+                    x, pruning_indices = apply_random(x, None, keep_rate)
+                    try:
+                        logger.info(
+                            "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                            method,
+                            i + 1,
+                            keep_rate,
+                            tuple(pruning_indices.shape),
+                            _tensor_hash(x),
+                        )
+                    except Exception:
+                        pass
+                    x = x.permute(1, 0, 2)
+            
             if idx in out_layers:
                 if isinstance(x, list):
                     out_tokens.append(x[1].clone())
                 else:
                     out_tokens.append(x.clone())
 
-        return [x, x], out_tokens
+        return [x, x], out_tokens, pruning_indices
 
-    def AnomalyCLIP_forward(self, x, out_layers, ffn):
+    def AnomalyCLIP_forward(self, x, out_layers, ffn, pruning_config=None):
         idx = 0
         out_tokens = []
-        for r in self.resblocks:
+        
+        # Pruning Cache for HiPrune
+        shallow_attn_cache = None
+        pruning_indices = None
+        from AnomalyCLIP_lib.pruning.methods import apply_fastv, apply_hiprune, apply_random
+
+        for i, r in enumerate(self.resblocks):
             idx += 1
-            x = r(x, ffn = ffn)
+            print(f"layer id {idx}")
+            if isinstance(x, list):
+                 print(f"DEBUG: Layer {idx} input shape: [Main: {x[0].shape}, Ori: {x[1].shape}]")
+            else:
+                 print(f"DEBUG: Layer {idx} input shape: {x.shape}")
+            # Determine if we need to retrieve attention weights
+            need_attn = False
+            if pruning_config:
+                method = pruning_config.get('method')
+                trigger_layer = pruning_config.get('trigger_layer')
+                shallow_layer = pruning_config.get('shallow_layer')
+                
+                if method == 'fastv' and (i + 1) == trigger_layer:
+                    need_attn = True
+                elif method == 'hiprune' and ((i + 1) == shallow_layer or (i + 1) == trigger_layer):
+                    need_attn = True
+            
+            if need_attn:
+                x, attn_weights = r(x, ffn=ffn, return_attn=True)
+                
+                # Cache shallow attention for HiPrune
+                if pruning_config.get('method') == 'hiprune' and (i + 1) == pruning_config.get('shallow_layer'):
+                    shallow_attn_cache = attn_weights
+            else:
+                x = r(x, ffn=ffn)
+            
+            # Apply Pruning
+            if pruning_config and (i + 1) == pruning_config.get('trigger_layer'):
+                method = pruning_config.get('method')
+                keep_rate = pruning_config.get('keep_rate', 0.5)
+                
+                if method == 'fastv':
+                    # Check if x is a list (dual path) or tensor
+                    if isinstance(x, list):
+                        # For dual path, we might need to prune both or just the main one.
+                        # Assuming main path is x[0]. 
+                        # This is tricky. FastV expects [B, L, C].
+                        # If x is list, it's [x_new, x_ori].
+                        # Pruning usually reduces L. Both paths should stay synchronized?
+                        # For now, let's assume we prune both if possible, or warn.
+                        # However, PointAD usually uses DPAM which might involve dual path.
+                        # Let's try to prune x[0] and x[1] identically?
+                        # attn_weights corresponds to... which path?
+                        # ResidualAttentionBlock returns attn_weights from self.attention(self.ln_1(x))
+                        # If dual path, attention is calculated on x_ori usually?
+                        # Let's look at ResidualAttentionBlock.attention logic.
+                        pass # Implementing pruning for dual path is complex. 
+                        # But wait, apply_fastv takes 'x'.
+                        # If x is list, we iterate.
+                        pass
+                    else:
+                        x = x.permute(1, 0, 2)
+                        x, pruning_indices = apply_fastv(x, attn_weights, keep_rate)
+                        try:
+                            logger.info(
+                                "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                                method,
+                                i + 1,
+                                keep_rate,
+                                tuple(pruning_indices.shape),
+                                _tensor_hash(x),
+                            )
+                        except Exception:
+                            pass
+                        print(f"DEBUG: Applied fastv. indices shape: {pruning_indices.shape}")
+                        x = x.permute(1, 0, 2)
+                elif method == 'hiprune':
+                    if not isinstance(x, list):
+                        alpha = pruning_config.get('alpha', 0.5)
+                        grid_size = pruning_config.get('grid_size', (14, 14))
+                        x = x.permute(1, 0, 2)
+                        x, pruning_indices = apply_hiprune(x, shallow_attn_cache, attn_weights, keep_rate, alpha, grid_size)
+                        try:
+                            logger.info(
+                                "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                                method,
+                                i + 1,
+                                keep_rate,
+                                tuple(pruning_indices.shape),
+                                _tensor_hash(x),
+                            )
+                        except Exception:
+                            pass
+                        # print(f"DEBUG: apply_hiprune ret type: {type(ret_hiprune)}")
+                        x = x.permute(1, 0, 2)
+                elif method == 'random':
+                    if not isinstance(x, list):
+                        x = x.permute(1, 0, 2)
+                        x, pruning_indices = apply_random(x, None, keep_rate)
+                        try:
+                            logger.info(
+                                "pruning method=%s layer=%d keep_rate=%.4f indices_shape=%s hash=%s",
+                                method,
+                                i + 1,
+                                keep_rate,
+                                tuple(pruning_indices.shape),
+                                _tensor_hash(x),
+                            )
+                        except Exception:
+                            pass
+                        x = x.permute(1, 0, 2)
+
             # print("out_layers", out_layers, idx)
             if idx in out_layers:
                 if isinstance(x, list):
                     out_tokens.append(x[0].clone())
                 else:
                     out_tokens.append(x.clone())
-        return x, out_tokens
+        return x, out_tokens, pruning_indices
 
-    def forward(self, x: torch.Tensor, out_layers = [6, 12, 18, 24], DPAM_layer = None, ffn = False):
+    def forward(self, x: torch.Tensor, out_layers = [6, 12, 18, 24], DPAM_layer = None, ffn = False, pruning_config = None):
         # visual encoder forward
         if not self.text_layer:
             out_tokens = []
 
             if DPAM_layer is None:
-                [x, x], out_tokens = self.ori_CLIP_with_patch_forward(x, out_layers)
-                return [x, x], out_tokens
+                [x, x], out_tokens, pruning_indices = self.ori_CLIP_with_patch_forward(x, out_layers, pruning_config=pruning_config)
+                return [x, x], out_tokens, pruning_indices
             else:
-                x, out_tokens = self.AnomalyCLIP_forward(x, out_layers, ffn)
-                return x, out_tokens
+                # When DPAM is used, we use AnomalyCLIP_forward.
+                # Currently we didn't add pruning to AnomalyCLIP_forward because of complexity (dual path).
+                # If pruning is required with DPAM, we need to implement it there too.
+                # Assuming for now pruning is for the base encoder or when DPAM is not active (or we accept no pruning with DPAM).
+                x, out_tokens, pruning_indices = self.AnomalyCLIP_forward(x, out_layers, ffn, pruning_config=pruning_config)
+                return x, out_tokens, pruning_indices
         # text encoder forward
         # ori text embedding
         elif self.design_deatails is None:
@@ -353,7 +575,7 @@ class VisionTransformer(nn.Module):
                 self.transformer.resblocks[-i].attn = self.attn
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor, features_list, ori_patch = False, proj_use = True, DPAM_layer = None, ffn = False):
+    def forward(self, x: torch.Tensor, features_list, ori_patch = False, proj_use = True, DPAM_layer = None, ffn = False, pruning_config = None):
 
         x = self.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
@@ -371,12 +593,33 @@ class VisionTransformer(nn.Module):
 
         pos = self.positional_embedding.to(x.dtype)
         x = x + pos
+        L_orig = x.shape[1]
         x = self.ln_pre(x)
 
         x = x.permute(1, 0, 2)  # NLD -> LND
-        [x, x_ori], patch_tokens = self.transformer(x, features_list, DPAM_layer = DPAM_layer, ffn = ffn)
-
-
+        ret = self.transformer(x, features_list, DPAM_layer = DPAM_layer, ffn = ffn, pruning_config = pruning_config)
+        
+        if len(ret) == 3:
+            [x, x_ori], patch_tokens, pruning_indices = ret
+        else:
+            [x, x_ori], patch_tokens = ret
+            pruning_indices = None
+            
+        # print(f"DEBUG: L_orig={L_orig}, pruning_indices={pruning_indices.shape if pruning_indices is not None else 'None'}")
+        # print(f"DEBUG: L_orig={L_orig}, pruning_indices={pruning_indices.shape if pruning_indices is not None else 'None'}")
+        
+        if pruning_indices is not None:
+             for i in range(len(patch_tokens)):
+                 pt = patch_tokens[i] # [K, B, C]
+                 pt = pt.permute(1, 0, 2) # [B, K, C]
+                 B_curr, K_curr, C_curr = pt.shape
+                 
+                 full_pt = torch.zeros(B_curr, L_orig, C_curr, device=pt.device, dtype=pt.dtype)
+                 idx = pruning_indices.unsqueeze(-1).expand(-1, -1, C_curr)
+                 full_pt.scatter_(1, idx, pt)
+                 
+                 patch_tokens[i] = full_pt.permute(1, 0, 2) # [L_orig, B, C]
+                 print(f"DEBUG: Restored patch_tokens[{i}] to {patch_tokens[i].shape}")
 
         if True:
             patch_token_list = []
@@ -385,7 +628,7 @@ class VisionTransformer(nn.Module):
                 patch_token_list.append(patch_token)
             patch_tokens = patch_token_list
 
-            return self.ln_post(x_ori.permute(1, 0, 2)[:, 0, :]) @ self.proj, patch_tokens
+            return self.ln_post(x_ori.permute(1, 0, 2)[:, 0, :]) @ self.proj, patch_tokens, pruning_indices
 
 
         return x
@@ -476,8 +719,11 @@ class AnomalyCLIP(nn.Module):
     def dtype(self):
         return self.visual.conv1.weight.dtype
 
-    def encode_image(self, image, feature_list = [], ori_patch = False, proj_use = True, DPAM_layer = None, ffn = False):
-        return self.visual(image.type(self.dtype), feature_list, ori_patch = ori_patch, proj_use = proj_use, DPAM_layer = DPAM_layer, ffn = ffn)
+    def encode_image(self, image, feature_list = [], ori_patch = False, proj_use = True, DPAM_layer = None, ffn = False, pruning_config = None):
+        if hasattr(self, 'text_layer') and self.text_layer:
+             return self.transformer(x)
+        else:
+             return self.visual(image.type(self.dtype), feature_list, ori_patch = ori_patch, proj_use = proj_use, DPAM_layer = DPAM_layer, ffn = ffn, pruning_config = pruning_config)
 
 
     def encode_text(self, text):

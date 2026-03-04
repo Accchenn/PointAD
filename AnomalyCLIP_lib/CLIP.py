@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+print("LOADING CLIP.PY FROM DISK", flush=True)
 
 class Bottleneck(nn.Module):
     expansion = 4
@@ -196,22 +197,33 @@ class ResidualAttentionBlock(nn.Module):
         self.attn_mask = attn_mask
         self.need_weights = need_weights
 
-    def attention(self, x: torch.Tensor):
+    def attention(self, x: torch.Tensor, return_attn=False):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
-        if self.need_weights == False:
+        if self.need_weights == False and not return_attn:
             return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
         else:
-            return self.attn(x, x, x, need_weights=True, attn_mask=self.attn_mask)
+            if return_attn:
+                x, attn_weights = self.attn(x, x, x, need_weights=True, attn_mask=self.attn_mask)
+                return x, attn_weights
+            return self.attn(x, x, x, need_weights=True, attn_mask=self.attn_mask)[0]
 
-    def forward(self, x: torch.Tensor):
-        if self.need_weights == False:
+    def forward(self, x: torch.Tensor, return_attn=False):
+        attn_weights = None
+        if self.need_weights == False and not return_attn:
             x = x + self.attention(self.ln_1(x))
             x = x + self.mlp(self.ln_2(x))
             return x
         else:
-            y, attn = self.attention(self.ln_1(x))
+            if return_attn:
+                y, attn_weights = self.attention(self.ln_1(x), return_attn=True)
+            else:
+                y = self.attention(self.ln_1(x))
+            
             x = x + y
             x = x + self.mlp(self.ln_2(x))
+            
+            if return_attn:
+                return x, attn_weights
             return x
 
 
@@ -222,8 +234,56 @@ class Transformer(nn.Module):
         self.layers = layers
         self.resblocks = nn.Sequential(*[ResidualAttentionBlock(width, heads, attn_mask, need_weights if i == layers - 1 else False) for i in range(layers)])
 
-    def forward(self, x: torch.Tensor):
-        return self.resblocks(x)
+    def forward(self, x: torch.Tensor, pruning_config=None):
+        # return self.resblocks(x)
+        
+        # Modified for Pruning Support
+        shallow_attn_cache = None
+        from AnomalyCLIP_lib.pruning.methods import apply_fastv, apply_hiprune, apply_random
+        
+        for i, r in enumerate(self.resblocks):
+            # Determine if we need to retrieve attention weights
+            need_attn = False
+            if pruning_config:
+                method = pruning_config.get('method')
+                trigger_layer = pruning_config.get('trigger_layer')
+                shallow_layer = pruning_config.get('shallow_layer')
+                
+                if method == 'fastv' and (i + 1) == trigger_layer:
+                    need_attn = True
+                elif method == 'hiprune' and ((i + 1) == shallow_layer or (i + 1) == trigger_layer):
+                    need_attn = True
+            
+            if need_attn:
+                x, attn_weights = r(x, return_attn=True)
+                
+                # Cache shallow attention for HiPrune
+                if pruning_config.get('method') == 'hiprune' and (i + 1) == pruning_config.get('shallow_layer'):
+                    shallow_attn_cache = attn_weights
+            else:
+                x = r(x)
+            
+            # Apply Pruning
+            if pruning_config and (i + 1) == pruning_config.get('trigger_layer'):
+                method = pruning_config.get('method')
+                keep_rate = pruning_config.get('keep_rate', 0.5)
+                
+                if method == 'fastv':
+                    x = x.permute(1, 0, 2) # [L, B, C] -> [B, L, C]
+                    x, _ = apply_fastv(x, attn_weights, keep_rate)
+                    x = x.permute(1, 0, 2) # [B, L, C] -> [L, B, C]
+                elif method == 'hiprune':
+                    alpha = pruning_config.get('alpha', 0.5)
+                    grid_size = pruning_config.get('grid_size', (14, 14))
+                    x = x.permute(1, 0, 2) # [L, B, C] -> [B, L, C]
+                    x, _ = apply_hiprune(x, shallow_attn_cache, attn_weights, keep_rate, alpha, grid_size)
+                    x = x.permute(1, 0, 2) # [B, L, C] -> [L, B, C]
+                elif method == 'random':
+                    x = x.permute(1, 0, 2) # [L, B, C] -> [B, L, C]
+                    x, _ = apply_random(x, None, keep_rate)
+                    x = x.permute(1, 0, 2) # [B, L, C] -> [L, B, C]
+        
+        return x
 
     def get_cast_dtype(self) -> torch.dtype:
         return self.resblocks[0].mlp.c_fc.weight.dtype
@@ -247,7 +307,7 @@ class VisionTransformer(nn.Module):
         self.ln_post = LayerNorm(width)
         self.proj = nn.Parameter(scale * torch.randn(width, output_dim))
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, pruning_config=None):
         x = self.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
@@ -270,7 +330,7 @@ class VisionTransformer(nn.Module):
         x = self.ln_pre(x)
 
         x = x.permute(1, 0, 2)  # NLD -> LND
-        x = self.transformer(x)
+        x = self.transformer(x, pruning_config=pruning_config)
         x = x.permute(1, 0, 2)  # LND -> NLD
 
         #x = self.ln_post(x[:, 0, :])
@@ -379,8 +439,8 @@ class CLIP(nn.Module):
     def dtype(self):
         return self.visual.conv1.weight.dtype
 
-    def encode_image(self, image):
-        return self.visual(image.type(self.dtype))
+    def encode_image(self, image, pruning_config=None):
+        return self.visual(image.type(self.dtype), pruning_config=pruning_config)
 
     def encode_text(self, text):
         x = self.token_embedding(text).type(self.dtype)  # [batch_size, n_ctx, d_model]

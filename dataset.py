@@ -6,10 +6,25 @@ import numpy as np
 import torch
 import os
 
+try:
+    # import open3d
+    pass
+except ImportError:
+    open3d = None
+
 def generate_class_info(dataset_name):
     class_name_map_class_id = {}
-    if dataset_name == 'mvtec_pc_3d_rgb':
-        obj_list = ["bagel", "cable_gland", "carrot", "cookie", "dowel", "foam", "peach", "potato", "rope", "tire",]
+    if dataset_name == 'mvtec_pc_3d_rgb' or dataset_name == "mvtec":
+        obj_list = ["bagel", 
+        "cable_gland", 
+        "carrot", 
+        "cookie", 
+        "dowel", 
+        "foam", 
+        "peach", 
+        "potato", 
+        "rope", 
+        "tire"]
   
     elif dataset_name == 'eye_pc_3d_rgb':
         obj_list = [
@@ -98,7 +113,10 @@ def generate_is_seen_for_point_in_each_view(d2_3d_cor_list, non_zero_index_arr):
     return is_seen, d2_3d_cor
 
 
-import open3d
+try:
+    import open3d
+except ImportError:
+    open3d = None
 class Dataset(data.Dataset):
     def __init__(self, root, transform, target_transform, target_transform_pc, dataset_name, train_dataset_name = None, point_size = 336, is_all = False, mode='test'):
         self.root = root
@@ -109,20 +127,63 @@ class Dataset(data.Dataset):
         self.dataset_name = dataset_name
         self.data_all = []
         if is_all:
-            meta_info = json.load(open(f'{self.root}/all_meta.json', 'r'))
+            meta_path = f'{self.root}/all_meta.json'
+            if os.path.exists(meta_path):
+                meta_info = json.load(open(meta_path, 'r'))
+            else:
+                 # Fallback if meta file not found (e.g. absolute path issue)
+                 print(f"Warning: {meta_path} not found.")
+                 meta_info = {}
         else:
             if mode == 'test':
-                meta_info = json.load(open(f'{self.root}/{train_dataset_name}_meta.json', 'r'))
+                 meta_path = f'{self.root}/{train_dataset_name}_meta.json'
             else:
-                meta_info = json.load(open(f'{self.root}/{obj_name}_meta.json', 'r'))
-            # meta_info = json.load(open(f'{self.root}/meta.json', 'r'))
+                 meta_path = f'{self.root}/{train_dataset_name}_meta.json'
+            
+            if os.path.exists(meta_path):
+                 meta_info = json.load(open(meta_path, 'r'))
+            else:
+                 print(f"Warning: {meta_path} not found. Trying all_meta.json")
+                 all_meta_path = f'{self.root}/all_meta.json'
+                 if os.path.exists(all_meta_path):
+                     meta_info = json.load(open(all_meta_path, 'r'))
+                 else:
+                     meta_info = {}
+
+        # meta_info = json.load(open(f'{self.root}/meta.json', 'r'))
         # meta_info = json.load(open(f'/remote-home/iot_zhouqihang/data/mvtec_3d_mv/mvtec_3d_9_views/meta_test.json', 'r'))
         name = self.root.split('/')[-1]
-        meta_info = meta_info[mode]
+        
+        if mode in meta_info:
+             meta_info = meta_info[mode]
+             self.cls_names = list(meta_info.keys())
+             for cls_name in self.cls_names:
+                 self.data_all.extend(meta_info[cls_name])
+        else:
+             print(f"Warning: Mode {mode} not found in meta info.")
+             self.cls_names = []
 
-        self.cls_names = list(meta_info.keys())
-        for cls_name in self.cls_names:
-            self.data_all.extend(meta_info[cls_name])
+        # Filter out 'combined' defect type samples (not supported in multi-class mapping)
+        original_count = len(self.data_all)
+        self.data_all = [
+            item for item in self.data_all 
+            if item.get('anomaly_type') != 'combined' and item.get('defect_type') != 'combined'
+        ]
+        filtered_count = len(self.data_all)
+        if filtered_count < original_count:
+             print(f"Filtered out {original_count - filtered_count} 'combined' samples. Remaining: {filtered_count}")
+
+        # Filter by train_dataset_name if specified (for multi-class training)
+        if train_dataset_name is not None:
+            original_count = len(self.data_all)
+            self.data_all = [
+                item for item in self.data_all 
+                if item.get('cls_name') == train_dataset_name
+            ]
+            filtered_count = len(self.data_all)
+            if filtered_count < original_count:
+                 print(f"Filtered to {train_dataset_name}: {filtered_count} samples (removed {original_count - filtered_count})")
+
         self.length = len(self.data_all)
 
         self.obj_list, self.class_name_map_class_id = generate_class_info(dataset_name)
@@ -132,9 +193,11 @@ class Dataset(data.Dataset):
     def __getitem__(self, index):
         data = self.data_all[index]
 
-        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == 'eye_pc_3d_rgb':
+        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == "mvtec" or self.dataset_name == 'eye_pc_3d_rgb':
             img_path, mask_path, cls_name, specie_name, anomaly = data['d2_img_path'], data['d2_mask_path'], data['cls_name'], \
                                                                 data['specie_name'], data['anomaly']
+            # NEW: Load defect_type from metadata, default to specie_name if not present
+            defect_type = data.get('defect_type', specie_name if anomaly > 0 else 'good')
             d2_render_img_path, d2_render_gt_path, d2_corrdinate_path = data['d2_render_img_path'], data['d2_render_gt_path'], data['d2_corrdinate']
         
         elif self.dataset_name == 'real_pc_3d_rgb':
@@ -168,7 +231,7 @@ class Dataset(data.Dataset):
         d2_3d_cor_list = []
         non_zero_index_list = []
         # for organized point ckoud
-        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == 'eye_pc_3d_rgb':
+        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == "mvtec" or self.dataset_name == 'eye_pc_3d_rgb':
             for idx, filename in enumerate(sorted(os.listdir(d2_corrdinate_path))):
                 if idx == 0:
                     template_non_zero_index = torch.zeros(self.point_size * self.point_size, dtype = torch.long)
@@ -197,29 +260,48 @@ class Dataset(data.Dataset):
         # remove the hidden points in each view
         is_seen, d2_3d_cor = generate_is_seen_for_point_in_each_view(d2_3d_cor_list, non_zero_index_arr)
         
-        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == 'eye_pc_3d_rgb':
-            img = Image.open(os.path.join(self.root, img_path))
+        if self.dataset_name == 'mvtec_pc_3d_rgb' or self.dataset_name == "mvtec" or self.dataset_name == 'eye_pc_3d_rgb':
+            # Handle paths that may already be absolute or contain the root directory
+            # Normalize paths for comparison to handle ./ prefix differences
+            norm_root = os.path.normpath(self.root)
+            norm_img_path = os.path.normpath(img_path)
+
+            # Check if img_path already contains self.root to avoid duplication
+            if os.path.isabs(img_path) or norm_img_path.startswith(norm_root):
+                full_img_path = img_path
+            else:
+                full_img_path = os.path.join(self.root, img_path)
+
+            img = Image.open(full_img_path)
             if anomaly == 0:
                 img_mask = Image.fromarray(np.zeros((img.size[0], img.size[1])), mode='L')
             else:
-                if os.path.isdir(os.path.join(self.root, mask_path)):
+                # Same path handling for mask_path
+                norm_mask_path = os.path.normpath(mask_path) if mask_path else ''
+                if mask_path and (os.path.isabs(mask_path) or norm_mask_path.startswith(norm_root)):
+                    full_mask_path = mask_path
+                else:
+                    full_mask_path = os.path.join(self.root, mask_path) if mask_path else ''
+
+                if os.path.isdir(full_mask_path):
                     img_mask = Image.fromarray(np.zeros((img.size[0], img.size[1])), mode='L')
                 else:
-                    img_mask = np.array(Image.open(os.path.join(self.root, mask_path)).convert('L')) > 0
+                    img_mask = np.array(Image.open(full_mask_path).convert('L')) > 0
                     img_mask = Image.fromarray(img_mask.astype(np.uint8) * 255, mode='L')
             # transforms
             img = self.transform(img) if self.transform is not None else img
             img_mask = self.target_transform(   
                 img_mask) if self.target_transform is not None and img_mask is not None else img_mask
             img_mask = [] if img_mask is None else img_mask
-            return {'img': img, 'img_mask': img_mask, 'cls_name': cls_name, 'anomaly': anomaly, 'd2_render_img': d2_render_img, 'd2_render_anomaly': rendering_anomaly, 'd2_render_gt': d2_render_gt, 'd2_3d_cor': d2_3d_cor,
-                    'img_path': os.path.join(self.root, img_path), "cls_id":self.class_name_map_class_id[cls_name], "d2_render_img_path": d2_render_img_path, "non_zero_index": non_zero_index_arr, "index":torch.LongTensor([index])}
+            return {'img': img, 'img_mask': img_mask, 'cls_name': cls_name, 'anomaly': anomaly, 'defect_type': defect_type, 'd2_render_img': d2_render_img, 'd2_render_anomaly': rendering_anomaly, 'd2_render_gt': d2_render_gt, 'd2_3d_cor': d2_3d_cor,
+                    'img_path': full_img_path, "cls_id":self.class_name_map_class_id[cls_name], "d2_render_img_path": d2_render_img_path, "non_zero_index": non_zero_index_arr, "index":torch.LongTensor([index])}
         
         elif self.dataset_name == 'real_pc_3d_rgb':
-            pcd = open3d.io.read_point_cloud(os.path.join(self.root, mask_path))
-            img_mask = np.array(pcd.colors)
-            img_mask[img_mask>0.5] = 1.0
-            img_mask[img_mask<0.5] = 0.0
-            img_mask = np.all(img_mask, axis = 1).astype(int)
-            return {'img': '', 'img_mask': img_mask, 'cls_name': cls_name, 'anomaly': anomaly, 'd2_render_img': d2_render_img, 'd2_render_anomaly': rendering_anomaly, 'd2_render_gt': d2_render_gt, 'd2_3d_cor': d2_3d_cor,
-                    'img_path': '',  "cls_id":self.class_name_map_class_id[cls_name], "d2_render_img_path": d2_render_img_path, "non_zero_index": non_zero_index_arr}
+             pass
+        # pcd = open3d.io.read_point_cloud(os.path.join(self.root, mask_path))
+        # img_mask = np.array(pcd.colors)
+        # img_mask[img_mask>0.5] = 1.0
+        # img_mask[img_mask<0.5] = 0.0
+        # img_mask = np.all(img_mask, axis = 1).astype(int)
+        # return {'img': '', 'img_mask': img_mask, 'cls_name': cls_name, 'anomaly': anomaly, 'd2_render_img': d2_render_img, 'd2_render_anomaly': rendering_anomaly, 'd2_render_gt': d2_render_gt, 'd2_3d_cor': d2_3d_cor,
+        #         'img_path': '',  "cls_id":self.class_name_map_class_id[cls_name], "d2_render_img_path": d2_render_img_path, "non_zero_index": non_zero_index_arr}

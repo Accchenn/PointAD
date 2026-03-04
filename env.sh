@@ -1,0 +1,1 @@
+source ../../envs/pointad/bin/activate

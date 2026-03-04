@@ -60,6 +60,7 @@ class MVTecSolver(object):
                             cls_name=cls_name,
                             specie_name=specie,
                             anomaly=1 if is_abnormal else 0,
+                            defect_type=specie if is_abnormal else 'good',  # NEW: explicit defect type for multi-class
                             d2_render_img_path=f'{img_path}/2d_rendering/{d2_img_name.split(".")[0]}',
                             d2_render_gt_path=f'{img_path}/2d_gt/{d2_img_name.split(".")[0]}',
                             d2_corrdinate=f'{img_path}/2d_3d_cor/{d2_img_name.split(".")[0]}',
@@ -75,5 +76,5 @@ class MVTecSolver(object):
             f.write(json.dumps(info, indent=4) + "\n")
         print('normal_samples', normal_samples, 'anomaly_samples', anomaly_samples)
 if __name__ == '__main__':
-    runner = MVTecSolver(root='/remote-home/iot_zhouqihang/data/mvtec_3d_mv/mvtec_3d_9_views')
+    runner = MVTecSolver(root='data/mvtec_3d_anomaly_detection')
     runner.run()

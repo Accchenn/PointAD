@@ -1,6 +1,7 @@
-from .utils import *
+from utils import *
 import numpy as np
-
+import os 
+# os.environ['OPEN3D_DISABLE_GUI'] = '1'
 from PIL import Image
 from torchvision import transforms
 import open3d as o3d
@@ -9,6 +10,10 @@ import cv2
 import torch.nn.functional as F
 import os
 import ipdb
+import logging
+
+logger = logging.getLogger(__name__)
+
     
 def render_and_save_point_cloud(o3d_pc_r, o3d_pc_gt_r, view_idx, cor_save_path, view_save_path, gt_save_path, point_size):
     vis = o3d.visualization.Visualizer()
@@ -127,6 +132,8 @@ def get_mv_images(tiff_path, rgb_path, gt_path, point_size, view_save_path = "./
 
        
 def process_directory(directory_path, point_size):
+    logger.info(f"Processing directory: {directory_path}")
+    print(f"Processing directory: {directory_path}")
     for root, dirs, files in os.walk(directory_path):
         dirs.sort()
         files.sort()
@@ -156,6 +163,10 @@ if __name__ == "__main__":
     point_sizes = [7, 12, 7, 6, 10, 5, 7, 8, 8, 8]
     for cls, point_size in zip(cls_list, point_sizes):
         base_directory = f"{args.data_path}/{cls}"
+        logger.info(f"Processing class: {cls} with point size: {point_size}")
+        print(f"Processing class: {cls} with point size: {point_size}")
         for folder in ["test"]:
             directory_path = os.path.join(base_directory, folder)
+            logger.info(f"Processing folder: {folder}")
+            print(f"Processing folder: {folder}")
             process_directory(directory_path, point_size)

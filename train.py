@@ -56,6 +56,18 @@ def train(args):
     prompt_learner.to(device)
     model.to(device)
     model.visual.DAPM_replace(DPAM_layer = 20)
+    
+    if args.finetune_from:
+        if os.path.isfile(args.finetune_from):
+            checkpoint = torch.load(args.finetune_from, map_location=device)
+            if "prompt_learner" in checkpoint:
+                prompt_learner.load_state_dict(checkpoint["prompt_learner"])
+                print(f"Loaded prompt_learner from {args.finetune_from}")
+            else:
+                print(f"No prompt_learner found in {args.finetune_from}")
+        else:
+            print(f"Checkpoint file not found: {args.finetune_from}")
+
     ##########################################################################################
     optimizer = torch.optim.Adam(list(prompt_learner.parameters()), lr=args.learning_rate, betas=(0.5, 0.999))
 
@@ -98,7 +110,17 @@ def train(args):
                 # DPAM_layer represents the number of layer refined by DPAM from top to bottom
                 # DPAM_layer = 1, no DPAM is used
                 # DPAM_layer = 20 as default
-                image_features, patch_features = model.encode_image(render_image, args.features_list, DPAM_layer = 20)
+                pruning_config = None
+                if args.pruning_method:
+                    pruning_config = {
+                        'method': args.pruning_method,
+                        'keep_rate': args.keep_rate,
+                        'trigger_layer': args.trigger_layer,
+                        'shallow_layer': args.shallow_layer,
+                        'alpha': args.alpha,
+                        'grid_size': (args.grid_size, args.grid_size)
+                    }
+                image_features, patch_features = model.encode_image(render_image, args.features_list, DPAM_layer = 20, pruning_config=pruning_config)
                 image_features = image_features / image_features.norm(dim=-1, keepdim=True)
                     
            ####################################
@@ -175,6 +197,16 @@ if __name__ == '__main__':
     parser.add_argument("--print_freq", type=int, default=1, help="print frequency")
     parser.add_argument("--save_freq", type=int, default=1, help="save frequency")
     parser.add_argument("--seed", type=int, default=111, help="random seed")
+
+    # Pruning arguments
+    parser.add_argument("--pruning_method", type=str, default=None, choices=[None, 'fastv', 'hiprune'], help="pruning method")
+    parser.add_argument("--keep_rate", type=float, default=0.5, help="pruning keep rate")
+    parser.add_argument("--trigger_layer", type=int, default=10, help="pruning trigger layer")
+    parser.add_argument("--shallow_layer", type=int, default=5, help="hiprune shallow layer")
+    parser.add_argument("--alpha", type=float, default=0.5, help="hiprune alpha")
+    parser.add_argument("--grid_size", type=int, default=14, help="hiprune grid size")
+    parser.add_argument("--finetune_from", type=str, default=None, help="checkpoint path to finetune from")
+
     args = parser.parse_args()
     setup_seed(args.seed)
     train(args)

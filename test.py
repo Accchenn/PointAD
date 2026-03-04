@@ -1,6 +1,8 @@
 import AnomalyCLIP_lib
 import torch
 import argparse
+import time
+from thop import profile, clever_format
 import torch.nn.functional as F
 from prompt_ensemble import AnomalyCLIP_PromptLearner
 from loss import FocalLoss, BinaryDiceLoss
@@ -14,6 +16,7 @@ import random
 import numpy as np
 from tabulate import tabulate
 from utils import get_transform
+import shutil
 
 def setup_seed(seed):
     torch.manual_seed(seed)
@@ -70,8 +73,13 @@ def test(args):
 
     preprocess, target_transform, target_transform_pc = get_transform(args)
     test_data = Dataset(root=dataset_dir, dataset_name = args.dataset, transform=preprocess, target_transform=target_transform, target_transform_pc = target_transform_pc, mode='test', is_all = True, point_size = args.point_size)
+    if args.test_class is not None:
+        test_data.data_all = [d for d in test_data.data_all if d.get("cls_name") == args.test_class]
+        test_data.length = len(test_data.data_all)
+        test_data.cls_names = [args.test_class]
     test_dataloader = torch.utils.data.DataLoader(test_data, batch_size=1, shuffle=False)
-    obj_list = test_data.obj_list
+    obj_list = [args.test_class] if args.test_class is not None else test_data.obj_list
+    # obj_list = ["bagel"]
     results = {}
     # metrics = {}
     for obj in obj_list:
@@ -91,13 +99,14 @@ def test(args):
         # metrics[obj]['pixel-aupro'] = 0
         # metrics[obj]['image-auroc'] = 0
         # metrics[obj]['image-ap'] = 0
-    obj_list = [c for c in obj_list if c != args.train_class]
+    if args.test_class is None:
+        obj_list = [c for c in obj_list if c != args.train_class]
     prompt_learner = AnomalyCLIP_PromptLearner(model.to("cpu"), AnomalyCLIP_parameters)
-    checkpoint = torch.load(args.checkpoint_path)
+    checkpoint = torch.load(args.checkpoint_path, map_location='cpu')
     prompt_learner.load_state_dict(checkpoint["prompt_learner"])
     prompt_learner.to(device)
     model.to(device)
-    model.visual.DAPM_replace(DPAM_layer = 20)
+    model.visual.DAPM_replace(DPAM_layer = args.dpam_layer)
 
     prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id = None)
     text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
@@ -106,13 +115,21 @@ def test(args):
 
 
     model.to(device)
+    inference_times = []
+    memories = []
+    last_integrate_heatmap_path = None
+    
     for idx, items in enumerate(tqdm(test_dataloader)):
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
         image = items['img'].to(device)
         cls_name = items['cls_name']
+        # print(cls_name)
         cls_id = items['cls_id']
         gt_mask = items['img_mask']
         gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
         results[cls_name[0]]['imgs_masks'].append(gt_mask)  # px
+        # print(gt_mask.shape)
         results[cls_name[0]]['gt_sp'].extend(items['anomaly'].detach().cpu())
 
 
@@ -128,8 +145,58 @@ def test(args):
         whole_image = torch.cat([render_image, image], dim = 0)
 ############################################################
 
+        # Construct pruning config
+        pruning_config = None
+        if args.pruning_method:
+            pruning_config = {
+                'method': args.pruning_method,
+                'keep_rate': args.keep_rate,
+                'trigger_layer': args.trigger_layer,
+                'shallow_layer': args.shallow_layer,
+                'alpha': args.alpha,
+                'grid_size': (args.grid_size, args.grid_size)
+            }
+
         with torch.no_grad():
-            image_features, patch_features = model.encode_image(whole_image, features_list, DPAM_layer = 20)
+            start_time = time.time()
+            # Unpack 3 return values: image_features, patch_features, pruning_indices
+            image_features, patch_features, pruning_indices = model.visual(whole_image.type(model.dtype), features_list, DPAM_layer = 20, pruning_config=pruning_config)
+            end_time = time.time()
+            inference_times.append(end_time - start_time)
+            if torch.cuda.is_available():
+                memories.append(torch.cuda.max_memory_allocated() / 1024 / 1024) # MB
+            else:
+                memories.append(0)
+            
+            # --- Visualization of Pruning Mask ---
+            if args.visualize_pruning and pruning_config:
+                from visualization import visualize_pruning_mask
+                grid_size = pruning_config['grid_size'] # (14, 14) or (24, 24)
+                
+                # Check pruning_indices structure. It might be None if no pruning happened.
+                if pruning_indices is not None:
+                    view_count = b * nv
+                    view_images = whole_image[:view_count]
+                    view_indices = pruning_indices[:view_count]
+                    
+                    # Extract status from img_path
+                    sample_path = items['img_path'][0]
+                    sample_status = sample_path.split('/')[-2]
+                    sample_filename = os.path.splitext(os.path.basename(sample_path))[0]
+                    
+                    for view_i in range(view_count):
+                        mask_save_path = os.path.join(
+                            args.save_path, 'imgs', 'pruning_mask', cls_name[0], sample_status,
+                            f"{sample_filename}_view{view_i}.png"
+                        )
+                        visualize_pruning_mask(
+                            view_images[view_i:view_i + 1],
+                            view_indices[view_i:view_i + 1],
+                            grid_size,
+                            save_path=mask_save_path,
+                        )
+            # -------------------------------------
+            
             image_features = image_features / image_features.norm(dim=-1, keepdim=True)
             text_probs = image_features.unsqueeze(1) @ text_features.permute(0, 2, 1)
             text_probs = (text_probs/0.07).softmax(-1)
@@ -167,6 +234,22 @@ def test(args):
             integrate_anomaly_map = (color_anomaly_map + anomaly_map)/2
             integrate_anomaly_map = torch.stack([torch.from_numpy(gaussian_filter(i, sigma = args.sigma)) for i in integrate_anomaly_map.detach().cpu()], dim = 0)
 #####################################################################
+            # Save heatmaps
+            visualizer(items['img_path'], anomaly_map.numpy(), args.image_size, args.save_path, cls_name, modality='point')
+            visualizer(items['img_path'], color_anomaly_map.numpy(), args.image_size, args.save_path, cls_name, modality='color')
+            visualizer(items['img_path'], integrate_anomaly_map.numpy(), args.image_size, args.save_path, cls_name, modality='integrate')
+            sample_img_path = items["img_path"][0]
+            sample_subdir = sample_img_path.split("/")[-2]
+            sample_filename = os.path.basename(sample_img_path)
+            last_integrate_heatmap_path = os.path.join(
+                args.save_path,
+                "imgs",
+                "integrate",
+                cls_name[0],
+                sample_subdir,
+                sample_filename,
+            )
+#####################################################################
 
             results[cls_name[0]]['pr_sp'].extend(0.5*anomaly_map.max() + 0.5*text_probs.detach().cpu())
             results[cls_name[0]]['color_pr_sp'].extend(color_anomaly_map.max() + color_text_probs.detach().cpu())
@@ -175,6 +258,10 @@ def test(args):
             results[cls_name[0]]['color_anomaly_maps'].append(color_anomaly_map)
             results[cls_name[0]]['integrate_anomaly_maps'].append(integrate_anomaly_map)
 
+    if last_integrate_heatmap_path is not None and os.path.exists(last_integrate_heatmap_path):
+        final_cls_name = args.test_class if args.test_class is not None else "last"
+        final_heatmap_path = os.path.join(args.save_path, f"final_heatmap_{final_cls_name}.png")
+        shutil.copyfile(last_integrate_heatmap_path, final_heatmap_path)
 
     table_ls = []
     image_auroc_list = []
@@ -194,7 +281,11 @@ def test(args):
     integrate_pixel_auroc_list = []
     integrate_pixel_aupro_list = []
 
-    obj_list = [c for c in test_data.obj_list if c != train_class]
+    if args.test_class is not None:
+        obj_list = [args.test_class]
+    else:
+        obj_list = [c for c in test_data.obj_list if c != train_class]
+    
     for obj in obj_list:
         table = []
         color_table = []
@@ -361,6 +452,41 @@ def test(args):
 
     logger.info("\n%s", integrate_results)
 
+    # Performance metrics
+    avg_inference_time = np.mean(inference_times)
+    fps = 1.0 / avg_inference_time if avg_inference_time > 0 else 0
+    avg_memory = np.mean(memories)
+    
+    logger.info(f"\nAverage Inference Time: {avg_inference_time*1000:.2f} ms")
+    logger.info(f"FPS: {fps:.2f}")
+    logger.info(f"Peak Memory: {avg_memory:.2f} MB")
+    
+    # MACs calculation (approximate)
+    try:
+         # Create dummy input with same shape
+         # We can't easily profile with thop because of the complex forward pass with keyword args and DPAM logic
+         # But we can estimate or try to run a simplified profile
+         dummy_input = torch.randn(1, 3, args.image_size, args.image_size).to(device)
+         
+         class VisualWrapper(torch.nn.Module):
+            def __init__(self, visual_model, features_list, dpam_layer, pruning_config):
+                super().__init__()
+                self.visual = visual_model
+                self.features_list = features_list
+                self.dpam_layer = dpam_layer
+                self.pruning_config = pruning_config
+            
+            def forward(self, x):
+                return self.visual(x, self.features_list, DPAM_layer=self.dpam_layer, pruning_config=self.pruning_config)
+        
+         wrapper = VisualWrapper(model.visual, features_list, args.dpam_layer, pruning_config)
+         macs, params = profile(wrapper, inputs=(dummy_input, ), verbose=False)
+         macs, params = clever_format([macs, params], "%.3f")
+         logger.info(f"MACs: {macs}")
+         logger.info(f"Params: {params}")
+    except Exception as e:
+         logger.info(f"Failed to calculate MACs: {e}")
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser("PointAD", add_help=True)
     # paths
@@ -369,6 +495,7 @@ if __name__ == '__main__':
     parser.add_argument("--checkpoint_path", type=str, default='./checkpoint/', help='path to checkpoint')
     # model
     parser.add_argument("--dataset", type=str, default='mvtec')
+    parser.add_argument("--visualize_pruning", action='store_true', help="Enable visualization of pruning mask")
     parser.add_argument("--features_list", type=int, nargs="+", default=[6, 12, 18, 24], help="features used")
     parser.add_argument("--image_size", type=int, default=518, help="image size")
     parser.add_argument("--depth", type=int, default=9, help="image size")
@@ -379,7 +506,17 @@ if __name__ == '__main__':
     parser.add_argument("--seed", type=int, default=111, help="random seed")
     parser.add_argument("--sigma", type=int, default=4, help="zero shot")
     parser.add_argument("--train_class", type=str, default="cookie", help="zero shot or few shot")
+    parser.add_argument("--test_class", type=str, default=None, help="only evaluate and save heatmaps for this class")
     parser.add_argument("--point_size", type=int, default=336, help="save frequency")
+    parser.add_argument("--dpam_layer", type=int, default=20, help="DPAM layer start index (from end)")
+    
+    # Pruning arguments
+    parser.add_argument("--pruning_method", type=str, default=None, choices=[None, 'fastv', 'hiprune', 'random'], help="pruning method")
+    parser.add_argument("--keep_rate", type=float, default=0.5, help="pruning keep rate")
+    parser.add_argument("--trigger_layer", type=int, default=10, help="pruning trigger layer")
+    parser.add_argument("--shallow_layer", type=int, default=5, help="hiprune shallow layer")
+    parser.add_argument("--alpha", type=float, default=0.5, help="hiprune alpha")
+    parser.add_argument("--grid_size", type=int, default=14, help="hiprune grid size")
     
     args = parser.parse_args()
     print(args)

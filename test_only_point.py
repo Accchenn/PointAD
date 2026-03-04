@@ -238,9 +238,9 @@ def test(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser("PointAD", add_help=True)
     # paths
-    parser.add_argument("--data_path", type=str, default="./data/visa", help="path to test dataset")
+    parser.add_argument("--data_path", type=str, default="./data/mvtec_3d_anomaly_detection", help="path to test dataset")
     parser.add_argument("--save_path", type=str, default='./results/', help='path to save results')
-    parser.add_argument("--checkpoint_path", type=str, default='./checkpoint/', help='path to checkpoint')
+    parser.add_argument("--checkpoint_path", type=str, default='exps_9_12_4_mv9_mvtec_3d_336_4/cookie/epoch_15.pth', help='path to checkpoint')
     # model
     parser.add_argument("--dataset", type=str, default='mvtec')
     parser.add_argument("--features_list", type=int, nargs="+", default=[6, 12, 18, 24], help="features used")

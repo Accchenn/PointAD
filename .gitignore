@@ -1,0 +1,44 @@
+AnomalyCLIP_libkb/*
+data
+.trae
+cache
+third_party/MultiADS
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Results and Checkpoints
+results*/
+checkpoint_*/
+checkpoint_multi_class*/
+checkpoint_multi_class_baseline*/
+checkpoint_multi_seg*/
+
+# Compressed files
+*.tar.gz
+*.zip
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
